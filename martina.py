@@ -29,23 +29,9 @@ except ImportError:
     TIENE_SAPI_DIRECTO = False
     import pyttsx3
 
-try:
-    import cv2
-except ImportError:
-    cv2 = None
-
-try:
-    from PIL import ImageGrab
-except ImportError:
-    ImageGrab = None
-
-try:
-    from ddgs import DDGS
-except ImportError:
-    try:
-        from duckduckgo_search import DDGS
-    except ImportError:
-        DDGS = None
+# cv2 / Pillow / DDGS se importan de forma perezosa dentro de cada función:
+# son pesados y en equipos pequeños (N150, 8 GB) no deben costar al arrancar
+# ni ocupar RAM si no se usa esa función.
 
 # --- CONFIGURACIÓN ---
 NOMBRE_ASISTENTE = "martina"
@@ -63,6 +49,7 @@ CORRECCIONES_VOZ = {
 
 MODELO_TEXTO = "qwen2.5:3b"            # En la Chuwi usa "qwen2.5:1.5b" para ahorrar RAM
 MODELO_VISION = "qwen2.5vl:3b"         # Alternativa ultraligera: "moondream"
+KEEP_ALIVE_MODELO = "30m"              # Mantener el modelo en RAM: recargarlo es muy lento en un N150
 HOST_OLLAMA = "http://localhost:11434" # Cambia por la IP de tu PC si quieres usarla en red
 INDICE_CAMARA = 0                      # 0 suele ser la cámara principal (o frontal en tablet)
 
@@ -80,9 +67,47 @@ ALTO_MALLA = 270
 RELLENOS_MALLA = ["#000f05", "#001a08", "#002610", "#003511", "#001207", "#00200d"]
 
 cliente_ollama = ollama.Client(host=HOST_OLLAMA)
+
+
+def _ram_total_gb() -> float:
+    class _MEMORYSTATUSEX(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", ctypes.c_uint32), ("dwMemoryLoad", ctypes.c_uint32),
+            ("ullTotalPhys", ctypes.c_uint64), ("ullAvailPhys", ctypes.c_uint64),
+            ("ullTotalPageFile", ctypes.c_uint64), ("ullAvailPageFile", ctypes.c_uint64),
+            ("ullTotalVirtual", ctypes.c_uint64), ("ullAvailVirtual", ctypes.c_uint64),
+            ("ullAvailExtendedVirtual", ctypes.c_uint64),
+        ]
+
+    try:
+        estado = _MEMORYSTATUSEX()
+        estado.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(estado)):
+            return estado.ullTotalPhys / (1024 ** 3)
+    except Exception:
+        pass
+    return 16.0
+
+
+def _seleccionar_modelos_ligeros():
+    """Con <=8 GB prefiere los modelos ligeros si están instalados en Ollama."""
+    global MODELO_TEXTO, MODELO_VISION
+    try:
+        instalados = {m.model for m in cliente_ollama.list().models}
+    except Exception:
+        return
+    ligero = _ram_total_gb() <= 8.5
+    prefs_texto = ["qwen2.5:1.5b", "qwen2.5:3b"] if ligero else ["qwen2.5:3b", "qwen2.5:1.5b"]
+    prefs_vision = ["moondream", "qwen2.5vl:3b"] if ligero else ["qwen2.5vl:3b", "moondream"]
+    MODELO_TEXTO = next((p for p in prefs_texto if p in instalados), MODELO_TEXTO)
+    MODELO_VISION = next((p for p in prefs_vision if p in instalados), MODELO_VISION)
+
+
+_seleccionar_modelos_ligeros()
 cola_voz = queue.Queue()
 hablando_event = threading.Event()
 alarma_sonando = threading.Event()
+procesando_event = threading.Event()  # Evita encolar ordenes al LLM en equipos lentos
 reiniciar_micro_event = threading.Event()
 
 microfono_seleccionado_idx = None
@@ -191,7 +216,9 @@ SONIDO_ALARMA = crear_wav_alarma()
 
 # --- 3. CAPTURA DE IMAGEN (CÁMARA Y PANTALLA) ---
 def capturar_camara_bytes() -> bytes:
-    if cv2 is None:
+    try:
+        import cv2
+    except ImportError:
         raise RuntimeError("Falta instalar 'opencv-python' (pip install opencv-python).")
 
     cap = cv2.VideoCapture(INDICE_CAMARA, cv2.CAP_DSHOW)
@@ -212,11 +239,11 @@ def capturar_camara_bytes() -> bytes:
             raise RuntimeError("No se pudo obtener imagen de la cámara.")
 
         alto, ancho = frame.shape[:2]
-        if ancho > 800:
-            escala = 800 / ancho
-            frame = cv2.resize(frame, (800, int(alto * escala)))
+        if ancho > 640:
+            escala = 640 / ancho
+            frame = cv2.resize(frame, (640, int(alto * escala)))
 
-        ok, buffer = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        ok, buffer = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
         if not ok:
             raise RuntimeError("Error al codificar la foto de la cámara.")
         return buffer.tobytes()
@@ -225,13 +252,15 @@ def capturar_camara_bytes() -> bytes:
 
 
 def capturar_pantalla_bytes() -> bytes:
-    if ImageGrab is None:
+    try:
+        from PIL import ImageGrab
+    except ImportError:
         raise RuntimeError("Falta instalar 'pillow' (pip install pillow).")
 
     captura = ImageGrab.grab()
-    captura.thumbnail((960, 960))
+    captura.thumbnail((800, 800))
     buffer = io.BytesIO()
-    captura.save(buffer, format="JPEG", quality=85)
+    captura.save(buffer, format="JPEG", quality=80)
     return buffer.getvalue()
 
 
@@ -379,6 +408,9 @@ class InterfazMartina:
         self.niveles_onda = [0.02] * NUM_BARRAS_ONDA
         self.buffer_onda = deque(maxlen=8192)
         self.ganancia_onda = 1.0
+        self._onda_version = 0
+        self._onda_dibujada = -1
+        self._onda_tamano = None
         self.malla_vertices, self.malla_triangulos, self.malla_contornos = crear_malla_cuerpo()
         self.nivel_malla = 0.0
         self.micros_disponibles = obtener_microfonos()
@@ -752,6 +784,7 @@ class InterfazMartina:
             return
         # Búfer circular con el audio real para dibujar la forma de onda
         self.buffer_onda.extend(muestras)
+        self._onda_version += 1
         # Niveles por barra usando el PICO de cada segmento (antes se tomaba
         # una sola muestra y se perdían los picos de la voz)
         if num_muestras < NUM_BARRAS_ONDA:
@@ -865,7 +898,8 @@ class InterfazMartina:
             boca.extend(cabeza(mx, my))
         can.create_polygon(boca, fill="#002610", outline=color, width=2)
 
-        self.root.after(50, self.dibujar_malla)
+        # En reposo (~10 fps bastan); animado cuando habla o suena la alarma
+        self.root.after(50 if (hablando_event.is_set() or alarma_sonando.is_set()) else 100, self.dibujar_malla)
 
     def dibujar_ondas(self):
         """Osciloscopio detallado: envolvente de picos + forma de onda real."""
@@ -876,6 +910,12 @@ class InterfazMartina:
             ancho = 458
         if alto <= 1:
             alto = 112
+        # Sin audio nuevo ni cambio de tamaño, no redibujar (ahorro de CPU en tablet)
+        if self._onda_version == self._onda_dibujada and self._onda_tamano == (ancho, alto):
+            self.root.after(50, self.dibujar_ondas)
+            return
+        self._onda_dibujada = self._onda_version
+        self._onda_tamano = (ancho, alto)
         centro_y = alto / 2
         amplitud_max = alto * 0.46
 
@@ -950,7 +990,7 @@ class InterfazMartina:
             text=f"PICO {pico_norm * 100:4.0f}%   GAN x{ganancia:.1f}",
             font=("Consolas", 8, "bold"), fill=color, anchor="nw",
         )
-        self.root.after(40, self.dibujar_ondas)
+        self.root.after(50, self.dibujar_ondas)
 
     def escribir_log(self, emisor: str, mensaje: str):
         def _insertar():
@@ -1225,8 +1265,15 @@ def buscar_en_web(orden_usuario: str, consulta: str, ui: InterfazMartina):
 
     fragmentos = []
 
+    try:
+        from ddgs import DDGS
+    except ImportError:
+        try:
+            from duckduckgo_search import DDGS
+        except ImportError:
+            DDGS = None
     if DDGS is not None:
-        for kwargs in ({"region": "es-es", "max_results": 5}, {"max_results": 5}):
+        for kwargs in ({"region": "es-es", "max_results": 3}, {"max_results": 3}):
             try:
                 resultados = list(DDGS().text(consulta_limpia, **kwargs))
                 for r in resultados:
@@ -1251,7 +1298,7 @@ def buscar_en_web(orden_usuario: str, consulta: str, ui: InterfazMartina):
         return
 
     try:
-        contexto_web = "\n".join(fragmentos[:5])
+        contexto_web = "\n".join(fragmentos[:3])
         fecha_hoy = time.strftime("%d/%m/%Y")
 
         ui.cambiar_estado("● Resumiendo resultados...", "#facc15")
@@ -1272,7 +1319,8 @@ def buscar_en_web(orden_usuario: str, consulta: str, ui: InterfazMartina):
                     "content": f"Pregunta: {orden_usuario}\n\nResultados encontrados:\n{contexto_web}",
                 },
             ],
-            options={"num_ctx": 2048, "temperature": 0.3},
+            keep_alive=KEEP_ALIVE_MODELO,
+            options={"num_ctx": 1536, "num_predict": 90, "temperature": 0.2},
         )
 
         respuesta_final = res["message"]["content"].strip()
@@ -1319,7 +1367,7 @@ def analizar_con_vision(orden_usuario: str, modo: str, ui: InterfazMartina):
                 }
             ],
             keep_alive=0,
-            options={"num_ctx": 1024, "temperature": 0.4},
+            options={"num_ctx": 1024, "num_predict": 80, "temperature": 0.3},
         )
 
         descripcion = res["message"]["content"].strip()
@@ -1331,8 +1379,97 @@ def analizar_con_vision(orden_usuario: str, modo: str, ui: InterfazMartina):
         hablar("No he podido ver la imagen. Comprueba la cámara o que el modelo de visión esté descargado.")
 
 
+# --- 10A. ENRUTAMIENTO LOCAL SIN LLM (clave en un N150: cada llamada al modelo cuesta segundos) ---
+_NUMEROS_ES = {
+    "cero": 0, "un": 1, "una": 1, "uno": 1, "dos": 2, "tres": 3, "cuatro": 4,
+    "cinco": 5, "seis": 6, "siete": 7, "ocho": 8, "nueve": 9, "diez": 10,
+    "once": 11, "doce": 12, "quince": 15, "veinte": 20, "treinta": 30,
+    "cuarenta": 40, "cincuenta": 50, "sesenta": 60, "medio": 0.5, "media": 0.5,
+}
+
+
+def _valor_numero(token: str) -> float:
+    token = token.strip().lower()
+    if re.fullmatch(r"\d+(?:[.,]\d+)?", token):
+        return float(token.replace(",", "."))
+    return float(_NUMEROS_ES.get(token, 0))
+
+
+def _extraer_ciudad(texto: str) -> str:
+    if " en " not in texto:
+        return CIUDAD_POR_DEFECTO
+    resto = texto.rsplit(" en ", 1)[-1]
+    resto = re.split(r"\b(?:hoy|mañana|manana|ahora|fuera|por favor)\b", resto)[0]
+    resto = re.sub(r"[^a-záéíóúñü ]", "", resto).strip()
+    resto = re.sub(r"\s+", " ", resto)
+    if resto.startswith("la "):
+        resto = resto[3:]
+    if not resto or len(resto) > 28 or resto in ("mi", "el", "la", "que"):
+        return CIUDAD_POR_DEFECTO
+    return resto.title()
+
+
+def _enrutamiento_local(orden: str):
+    """Devuelve dict de accion si se puede resolver sin LLM; None si hace falta el modelo."""
+    texto = orden.lower().strip().strip("¿?¡!.")
+    base = {
+        "accion": "charla", "minutos": 0.0, "ciudad": CIUDAD_POR_DEFECTO,
+        "consulta_web": orden.strip(), "respuesta": "",
+    }
+    if texto in ("hola", "buenas", "buenos dias", "buenas tardes", "buenas noches", "hey"):
+        base["respuesta"] = "Hola, aquí estoy. Dime qué necesitas."
+        return base
+    if re.search(r"\bqu[eé] hora es\b", texto):
+        base["respuesta"] = f"Son las {time.strftime('%H:%M')}."
+        return base
+    if re.search(r"\b(alarma|temporizador|cron[oó]metro|despi[eé]rtame|av[ií]same)\b", texto):
+        m = re.search(r"(\d+(?:[.,]\d+)?|[a-záéíóúñü]+)\s*(horas?|minutos?|mins?|segundos?|segs?)\b", texto)
+        if m:
+            valor = _valor_numero(m.group(1))
+            unidad = m.group(2)
+            minutos = valor * 60 if unidad.startswith("hora") else valor / 60 if unidad.startswith("seg") else valor
+            if minutos > 0:
+                etiqueta = f"{int(minutos)} minutos" if float(minutos).is_integer() else f"{minutos:g} minutos"
+                base.update(accion="alarma", minutos=minutos, respuesta=f"¡Claro! Alarma de {etiqueta}.")
+                return base
+        base["respuesta"] = "¿Para cuánto tiempo pongo la alarma?"
+        return base
+    if re.search(r"\bc[aá]mara\b|qu[eé]\s+ves|mira\s+(delante|esto|aqu[ií])|delante de ti", texto):
+        base["accion"] = "camara"
+        return base
+    if re.search(r"\bpantalla\b|\bescritorio\b|\bmonitor\b", texto):
+        base["accion"] = "pantalla"
+        return base
+    if re.search(r"\b(tiempo|clima|temperatura|lluvia|viento|soleado|nublado)\b|hace (fr[ií]o|calor)\b", texto):
+        base.update(accion="clima", ciudad=_extraer_ciudad(texto))
+        return base
+    if re.search(r"\bbusc(a|ar)\b|noticias|precio|cu[aá]nto cuesta|marcador", texto):
+        base["accion"] = "web"
+        return base
+    return None
+
+
 # --- 10. CEREBRO ENRUTADOR ---
-def procesar_orden(orden: str, ui: InterfazMartina):
+def _procesar_orden_impl(orden: str, ui: InterfazMartina):
+    # 1) Atajo local sin LLM (instantáneo incluso en un N150)
+    local = _enrutamiento_local(orden)
+    if local is not None:
+        accion_local = local["accion"]
+        if accion_local == "clima":
+            consultar_clima(local["ciudad"], orden, ui)
+            return
+        if accion_local == "web":
+            buscar_en_web(orden, local["consulta_web"], ui)
+            return
+        if accion_local in ("camara", "pantalla"):
+            analizar_con_vision(orden, accion_local, ui)
+            return
+        hablar(local["respuesta"] or "De acuerdo.", grito=False)
+        if accion_local == "alarma" and local["minutos"] > 0:
+            programar_alarma(local["minutos"], ui)
+        return
+
+    # 2) Solo lo ambiguo/charla pasa por Ollama
     ui.cambiar_estado("● Pensando...", "#facc15")
     prompt_sistema = (
         "Eres Martina, una asistente de voz simpática, expresiva y directa. "
@@ -1359,7 +1496,8 @@ def procesar_orden(orden: str, ui: InterfazMartina):
                 {"role": "user", "content": orden},
             ],
             format="json",
-            options={"num_ctx": 1024, "temperature": 0.3},
+            keep_alive=KEEP_ALIVE_MODELO,
+            options={"num_ctx": 512, "num_predict": 110, "temperature": 0.2},
         )
         datos = json.loads(res["message"]["content"])
         accion = datos.get("accion", "charla")
@@ -1392,6 +1530,18 @@ def procesar_orden(orden: str, ui: InterfazMartina):
         ui.escribir_log("Error Ollama", f"No se pudo conectar con {MODELO_TEXTO}: {e}")
         ui.cambiar_estado(ui.texto_estado_escucha(), "#4ade80")
         hablar("No consigo conectar con mi cerebro en Ollama.")
+
+
+def procesar_orden(orden: str, ui: InterfazMartina):
+    """Ejecuta una orden como máximo a la vez (en un N150 dos LLMs a la vez se pelean por la CPU)."""
+    if procesando_event.is_set():
+        ui.escribir_log("Sistema", "Ya estoy procesando otra orden; espera un segundo.")
+        return
+    procesando_event.set()
+    try:
+        _procesar_orden_impl(orden, ui)
+    finally:
+        procesando_event.clear()
 
 
 # --- 11. DESCARGA AUTOMÁTICA Y ESCUCHA CONTINUA ---
