@@ -1406,8 +1406,8 @@ def analizar_con_vision(orden_usuario: str, modo: str, ui: InterfazMartina):
     try:
         try:
             cliente_ollama.generate(model=MODELO_TEXTO, prompt="", keep_alive=0)
-        except Exception:
-            pass
+        except Exception as e:
+            ui.escribir_log("Sistema", f"No se pudo liberar el modelo de texto ({MODELO_TEXTO}): {e}")
 
         if modo == "camara":
             ui.cambiar_estado("● Mirando por la cámara...", "#c084fc")
@@ -1426,26 +1426,45 @@ def analizar_con_vision(orden_usuario: str, modo: str, ui: InterfazMartina):
             "describiendo lo que ves en la imagen para responder a su petición."
         )
 
-        res = cliente_ollama.chat(
-            model=MODELO_VISION,
-            messages=[
-                {
-                    "role": "user",
-                    "content": prompt_vision,
-                    "images": [imagen_bytes],
-                }
-            ],
-            keep_alive=0,
-            options={"num_ctx": 1024, "num_predict": 80, "temperature": 0.3},
-        )
-
-        descripcion = res["message"]["content"].strip()
+        # Algunos modelos de visión (p. ej. moondream) responden vacio por /api/chat
+        # pero bien por /api/generate: si chat viene vacio, reintentar por generate.
+        descripcion = ""
+        try:
+            res = cliente_ollama.chat(
+                model=MODELO_VISION,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": prompt_vision,
+                        "images": [imagen_bytes],
+                    }
+                ],
+                keep_alive=0,
+                options={"num_ctx": 1024, "num_predict": 80, "temperature": 0.3},
+            )
+            descripcion = str(res.get("message", {}).get("content", "")).strip()
+        except Exception as e_chat:
+            ui.escribir_log("Sistema", f"Visión por chat fallo ({MODELO_VISION}): {e_chat}; probando generate")
+        if not descripcion:
+            ui.escribir_log("Sistema", f"{MODELO_VISION} no respondio por chat; probando por generate...")
+            res_gen = cliente_ollama.generate(
+                model=MODELO_VISION,
+                prompt=prompt_vision,
+                images=[imagen_bytes],
+                keep_alive=0,
+                options={"num_ctx": 1024, "num_predict": 80, "temperature": 0.3},
+            )
+            descripcion = str(res_gen.get("response", "")).strip()
+        if not descripcion:
+            raise RuntimeError(
+                f"El modelo {MODELO_VISION} devolvio una descripcion vacia por chat y por generate"
+            )
         hablar(descripcion, grito=False)
 
     except Exception as e:
-        ui.escribir_log("Error Visión", str(e))
+        ui.escribir_log("Error Visión", f"Modelo {MODELO_VISION}: {e}")
         ui.cambiar_estado(ui.texto_estado_escucha(), "#4ade80")
-        hablar("No he podido ver la imagen. Comprueba la cámara o que el modelo de visión esté descargado.")
+        hablar("No he podido ver la imagen. Comprueba la cámara o que el modelo de visión esté descargado. En el chat tienes el error exacto.")
 
 
 # --- 10A. ENRUTAMIENTO LOCAL SIN LLM (clave en un N150: cada llamada al modelo cuesta segundos) ---
