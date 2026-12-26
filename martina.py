@@ -362,9 +362,19 @@ class InterfazMartina:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("Asistente Martina")
-        self.root.geometry("490x950")
         self.root.configure(bg="#000000")
-        self.root.resizable(False, False)
+        self.root.resizable(True, True)
+        self.root.minsize(430, 520)
+        # Tamaño inicial adaptado a la pantalla (tablet en horizontal incluida)
+        ancho_pant = self.root.winfo_screenwidth()
+        alto_pant = self.root.winfo_screenheight()
+        ancho_ini = min(1180, max(460, int(ancho_pant * 0.96)))
+        alto_ini = min(950, max(540, int(alto_pant * 0.94)))
+        self.root.geometry(f"{ancho_ini}x{alto_ini}")
+        self._resize_job = None
+        self._modo_doble = None
+        self._categoria_altura = None
+        self.root.bind("<Configure>", self._al_redimensionar)
 
         self.niveles_onda = [0.02] * NUM_BARRAS_ONDA
         self.buffer_onda = deque(maxlen=8192)
@@ -375,17 +385,26 @@ class InterfazMartina:
         self.voces_disponibles = obtener_voces_windows()
         self.exigir_palabra_clave = tk.BooleanVar(value=True)
 
+        # Cabecera fija + dos contenedores de layout (1 columna / 2 columnas)
+        self.frame_superior = tk.Frame(root, bg="#000000")
+        self.frame_superior.pack(fill="x", pady=(10, 4))
+        self.body = tk.Frame(root, bg="#000000")
+        self.body.pack(fill="both", expand=True)
+        self.col_izquierda = tk.Frame(self.body, bg="#000000")
+        self.col_derecha = tk.Frame(self.body, bg="#000000")
+        self.separador = tk.Frame(self.body, bg=COLOR_NEON_OSCURO, width=2)
+
         self.lbl_estado = tk.Label(
-            root,
+            self.frame_superior,
             text="● Iniciando...",
             font=("Segoe UI", 11, "bold"),
             fg="#facc15",
             bg="#000000",
         )
-        self.lbl_estado.pack(pady=(12, 6))
+        self.lbl_estado.pack(pady=(2, 2))
 
         # Selector de micrófono
-        frame_micro = tk.Frame(root, bg="#000000")
+        frame_micro = tk.Frame(self.col_izquierda, bg="#000000")
         frame_micro.pack(fill="x", padx=16, pady=(0, 6))
 
         tk.Label(
@@ -409,7 +428,7 @@ class InterfazMartina:
         self._seleccionar_micro_inicial()
 
         # Selector de voz + botón de prueba
-        frame_voz = tk.Frame(root, bg="#000000")
+        frame_voz = tk.Frame(self.col_izquierda, bg="#000000")
         frame_voz.pack(fill="x", padx=16, pady=(0, 6))
 
         tk.Label(
@@ -446,12 +465,12 @@ class InterfazMartina:
         self.btn_test_voz.pack(side="right")
 
         # Opción de palabra clave
-        frame_opts = tk.Frame(root, bg="#000000")
+        frame_opts = tk.Frame(self.col_izquierda, bg="#000000")
         frame_opts.pack(fill="x", padx=16, pady=(0, 6))
 
         self.chk_wake = tk.Checkbutton(
             frame_opts,
-            text='Exigir decir "Oye Martina" antes de cada orden (desmarca para hablar libre)',
+            text='Exigir decir "Oye Martina" (desmarca = hablar libre)',
             variable=self.exigir_palabra_clave,
             font=("Segoe UI", 9),
             fg="#b8ffd0",
@@ -465,28 +484,26 @@ class InterfazMartina:
 
         # Avatar: cuerpo y cara con malla de triángulos neón sobre negro
         self.canvas_malla = tk.Canvas(
-            root,
+            self.col_izquierda,
             width=ANCHO_MALLA,
             height=ALTO_MALLA,
             bg="#000000",
             highlightthickness=1,
             highlightbackground=COLOR_NEON_OSCURO,
         )
-        self.canvas_malla.pack(fill="x", padx=16, pady=(0, 8))
 
         # Visualizador de ondas
         self.canvas_ondas = tk.Canvas(
-            root,
+            self.col_izquierda,
             height=112,
             bg="#000000",
             highlightthickness=1,
             highlightbackground=COLOR_NEON_OSCURO,
         )
-        self.canvas_ondas.pack(fill="x", padx=16, pady=(0, 10))
 
         # Reloj de cuenta atrás
         self.lbl_timer = tk.Label(
-            root,
+            self.col_izquierda,
             text="--:--",
             font=("Consolas", 32, "bold"),
             fg="#e4e4e7",
@@ -494,10 +511,9 @@ class InterfazMartina:
             width=10,
             pady=6,
         )
-        self.lbl_timer.pack(pady=4)
 
         self.btn_parar = tk.Button(
-            root,
+            self.col_izquierda,
             text="DETENER ALARMA",
             font=("Segoe UI", 10, "bold"),
             fg="#ffffff",
@@ -508,13 +524,13 @@ class InterfazMartina:
             state="disabled",
             command=self.parar_alarma_ui,
             padx=16,
-            pady=6,
+            pady=8,
         )
-        self.btn_parar.pack(pady=(4, 10))
 
-        # Historial de conversación
+        # Historial de conversación (con scroll vertical)
+        self.frame_chat = tk.Frame(self.col_derecha, bg="#000000")
         self.log = tk.Text(
-            root,
+            self.frame_chat,
             font=("Segoe UI", 10),
             fg="#eaffef",
             bg="#000000",
@@ -522,16 +538,31 @@ class InterfazMartina:
             highlightthickness=1,
             highlightbackground=COLOR_NEON_OSCURO,
             wrap="word",
-            height=5,
+            height=4,
             padx=10,
             pady=10,
             state="disabled",
         )
-        self.log.pack(fill="both", expand=True, padx=16, pady=(0, 10))
+        self.scroll_log = tk.Scrollbar(
+            self.frame_chat,
+            orient="vertical",
+            width=16,
+            bg="#001207",
+            troughcolor="#000000",
+            activebackground=COLOR_NEON_OSCURO,
+            relief="flat",
+            command=self.log.yview,
+        )
+        self.log.configure(yscrollcommand=self.scroll_log.set)
+        self.log.pack(side="left", fill="both", expand=True)
+        self.scroll_log.pack(side="right", fill="y")
+        self.log.bind(
+            "<MouseWheel>",
+            lambda e: self.log.yview_scroll(int(-e.delta / 120) or (-1 if e.delta > 0 else 1), "units"),
+        )
 
         # Entrada manual por texto
-        frame_input = tk.Frame(root, bg="#000000")
-        frame_input.pack(fill="x", padx=16, pady=(0, 14))
+        frame_input = tk.Frame(self.col_derecha, bg="#000000")
 
         self.entry_texto = tk.Entry(
             frame_input,
@@ -541,7 +572,7 @@ class InterfazMartina:
             insertbackground="#00ff41",
             relief="flat",
         )
-        self.entry_texto.pack(side="left", fill="x", expand=True, ipady=6, padx=(0, 8))
+        self.entry_texto.pack(side="left", fill="x", expand=True, ipady=9, padx=(0, 8))
         self.entry_texto.bind("<Return>", self.enviar_texto_manual)
 
         self.btn_enviar = tk.Button(
@@ -553,14 +584,106 @@ class InterfazMartina:
             relief="flat",
             command=self.enviar_texto_manual,
             padx=14,
-            pady=4,
+            pady=7,
         )
         self.btn_enviar.pack(side="right")
+
+        self._bloques_izquierda = [
+            frame_micro, frame_voz, frame_opts,
+            self.canvas_malla, self.canvas_ondas, self.lbl_timer, self.btn_parar,
+        ]
+        self._bloques_chat = [self.frame_chat, frame_input]
+        self._aplicar_layout(forzar=True)
 
         self.root.protocol("WM_DELETE_WINDOW", self.cerrar_app)
         self.actualizar_reloj()
         self.dibujar_ondas()
         self.dibujar_malla()
+
+    def _al_redimensionar(self, event=None):
+        if event is not None and event.widget is not self.root:
+            return
+        if self._resize_job:
+            try:
+                self.root.after_cancel(self._resize_job)
+            except tk.TclError:
+                pass
+        self._resize_job = self.root.after(120, self._aplicar_layout_diferido)
+
+    def _aplicar_layout_diferido(self):
+        self._resize_job = None
+        self._aplicar_layout()
+
+    def _aplicar_layout(self, forzar: bool = False):
+        """1 columna si es estrecho; 2 columnas (controles | chat) si es ancho."""
+        ancho_v = self.root.winfo_width()
+        alto_v = self.root.winfo_height()
+        if ancho_v <= 1 or alto_v <= 1:
+            return
+        doble = ancho_v >= 780
+        # Alto del avatar: mantener la proporción 458x270 sin exceder el alto útil
+        ancho_malla = 360 if doble else max(300, ancho_v - 32)
+        alto_ideal = int(ancho_malla * ALTO_MALLA / ANCHO_MALLA)
+        if alto_v < 600:
+            tope_alto, alto_ondas = 185, 56
+        elif alto_v < 760:
+            tope_alto, alto_ondas = 250, 72
+        elif alto_v < 900:
+            tope_alto, alto_ondas = 270, 88
+        else:
+            tope_alto, alto_ondas = 270, 112
+        categoria = (min(alto_ideal, tope_alto), alto_ondas)
+        if not forzar and doble == self._modo_doble and categoria == self._categoria_altura:
+            return
+        self._modo_doble = doble
+        self._categoria_altura = categoria
+        self.canvas_malla.configure(width=360 if doble else ANCHO_MALLA, height=categoria[0])
+        self.canvas_ondas.configure(height=categoria[1])
+
+        f_micro, f_voz, f_opts, can_malla, can_ondas, lbl_timer, btn_parar = self._bloques_izquierda
+        f_chat, f_input = self._bloques_chat
+        for bloque in self._bloques_izquierda + self._bloques_chat:
+            try:
+                bloque.pack_forget()
+            except tk.TclError:
+                pass
+
+        if doble:
+            self.body.columnconfigure(0, weight=0, minsize=384)
+            self.body.columnconfigure(1, weight=0, minsize=0)
+            self.body.columnconfigure(2, weight=1, minsize=0)
+            self.body.rowconfigure(0, weight=1)
+            self.body.rowconfigure(1, weight=0)
+            self.col_izquierda.grid(row=0, column=0, sticky="nsew")
+            self.separador.grid(row=0, column=1, sticky="nsew", padx=(4, 4))
+            self.col_derecha.grid(row=0, column=2, sticky="nsew")
+            f_micro.pack(in_=self.col_izquierda, fill="x", padx=(12, 10), pady=(8, 6))
+            f_voz.pack(in_=self.col_izquierda, fill="x", padx=(12, 10), pady=(0, 6))
+            f_opts.pack(in_=self.col_izquierda, fill="x", padx=(12, 10), pady=(0, 6))
+            can_malla.pack(in_=self.col_izquierda, fill="x", padx=(12, 10), pady=(0, 6))
+            can_ondas.pack(in_=self.col_izquierda, fill="x", padx=(12, 10), pady=(0, 6))
+            lbl_timer.pack(in_=self.col_izquierda, fill="x", pady=(2, 2))
+            btn_parar.pack(in_=self.col_izquierda, fill="x", padx=(12, 10), pady=(4, 8))
+            f_chat.pack(in_=self.col_derecha, fill="both", expand=True, padx=(10, 8), pady=(10, 8))
+            f_input.pack(in_=self.col_derecha, fill="x", padx=(10, 8), pady=(0, 10))
+        else:
+            self.body.columnconfigure(0, weight=1, minsize=0)
+            self.body.columnconfigure(1, weight=0, minsize=0)
+            self.body.columnconfigure(2, weight=0, minsize=0)
+            self.body.rowconfigure(0, weight=0)
+            self.body.rowconfigure(1, weight=1)
+            self.col_izquierda.grid(row=0, column=0, sticky="nsew")
+            self.separador.grid_forget()
+            self.col_derecha.grid(row=1, column=0, sticky="nsew")
+            f_micro.pack(fill="x", padx=16, pady=(4, 6))
+            f_voz.pack(fill="x", padx=16, pady=(0, 6))
+            f_opts.pack(fill="x", padx=16, pady=(0, 6))
+            can_malla.pack(fill="x", padx=16, pady=(0, 8))
+            can_ondas.pack(fill="x", padx=16, pady=(0, 8))
+            lbl_timer.pack(pady=(2, 2))
+            btn_parar.pack(pady=(2, 8))
+            f_chat.pack(fill="both", expand=True, padx=16, pady=(0, 8))
+            f_input.pack(fill="x", padx=16, pady=(0, 12))
 
     def texto_estado_escucha(self) -> str:
         if self.exigir_palabra_clave.get():
