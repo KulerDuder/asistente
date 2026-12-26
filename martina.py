@@ -96,11 +96,23 @@ def _seleccionar_modelos_ligeros():
         instalados = {m.model for m in cliente_ollama.list().models}
     except Exception:
         return
+    # Ollama guarda muchos modelos como "moondream:latest": comparar sin esa etiqueta
+    def _sin_latest(nombre: str) -> str:
+        return nombre[:-7] if nombre.endswith(":latest") else nombre
+
+    por_nombre = {_sin_latest(n): n for n in instalados}
+
+    def _elegir(prefs, actual):
+        for p in prefs:
+            if _sin_latest(p) in por_nombre:
+                return por_nombre[_sin_latest(p)]
+        return actual
+
     ligero = _ram_total_gb() <= 8.5
     prefs_texto = ["qwen2.5:1.5b", "qwen2.5:3b"] if ligero else ["qwen2.5:3b", "qwen2.5:1.5b"]
     prefs_vision = ["moondream", "qwen2.5vl:3b"] if ligero else ["qwen2.5vl:3b", "moondream"]
-    MODELO_TEXTO = next((p for p in prefs_texto if p in instalados), MODELO_TEXTO)
-    MODELO_VISION = next((p for p in prefs_vision if p in instalados), MODELO_VISION)
+    MODELO_TEXTO = _elegir(prefs_texto, MODELO_TEXTO)
+    MODELO_VISION = _elegir(prefs_vision, MODELO_VISION)
 
 
 _seleccionar_modelos_ligeros()
@@ -514,6 +526,29 @@ class InterfazMartina:
         )
         self.chk_wake.pack(side="left")
 
+        # Desplegables para elegir modelo normal y modelo de visión (desde Ollama)
+        frame_modelos = tk.Frame(self.col_izquierda, bg="#000000")
+        for texto_etiqueta, nombre_combo, handler in (
+            ("Modelo normal:", "combo_modelo_texto", self.al_cambiar_modelo_texto),
+            ("Modelo visión:", "combo_modelo_vision", self.al_cambiar_modelo_vision),
+        ):
+            fila_modelo = tk.Frame(frame_modelos, bg="#000000")
+            fila_modelo.pack(fill="x", pady=(0, 4))
+            tk.Label(
+                fila_modelo,
+                text=texto_etiqueta,
+                font=("Segoe UI", 9, "bold"),
+                fg="#6ee7a0",
+                bg="#000000",
+                width=14,
+                anchor="w",
+            ).pack(side="left")
+            combo_modelo = ttk.Combobox(fila_modelo, state="readonly", font=("Segoe UI", 9))
+            combo_modelo.pack(side="left", fill="x", expand=True)
+            combo_modelo.bind("<<ComboboxSelected>>", handler)
+            setattr(self, nombre_combo, combo_modelo)
+        self._rellenar_combo_modelos()
+
         # Avatar: cuerpo y cara con malla de triángulos neón sobre negro
         self.canvas_malla = tk.Canvas(
             self.col_izquierda,
@@ -621,7 +656,7 @@ class InterfazMartina:
         self.btn_enviar.pack(side="right")
 
         self._bloques_izquierda = [
-            frame_micro, frame_voz, frame_opts,
+            frame_micro, frame_voz, frame_opts, frame_modelos,
             self.canvas_malla, self.canvas_ondas, self.lbl_timer, self.btn_parar,
         ]
         self._bloques_chat = [self.frame_chat, frame_input]
@@ -657,9 +692,9 @@ class InterfazMartina:
         ancho_malla = 360 if doble else max(300, ancho_v - 32)
         alto_ideal = int(ancho_malla * ALTO_MALLA / ANCHO_MALLA)
         if alto_v < 600:
-            tope_alto, alto_ondas = 185, 56
+            tope_alto, alto_ondas = 160, 56
         elif alto_v < 760:
-            tope_alto, alto_ondas = 250, 72
+            tope_alto, alto_ondas = 225, 72
         elif alto_v < 900:
             tope_alto, alto_ondas = 270, 88
         else:
@@ -672,7 +707,7 @@ class InterfazMartina:
         self.canvas_malla.configure(width=360 if doble else ANCHO_MALLA, height=categoria[0])
         self.canvas_ondas.configure(height=categoria[1])
 
-        f_micro, f_voz, f_opts, can_malla, can_ondas, lbl_timer, btn_parar = self._bloques_izquierda
+        f_micro, f_voz, f_opts, f_modelos, can_malla, can_ondas, lbl_timer, btn_parar = self._bloques_izquierda
         f_chat, f_input = self._bloques_chat
         for bloque in self._bloques_izquierda + self._bloques_chat:
             try:
@@ -692,6 +727,7 @@ class InterfazMartina:
             f_micro.pack(in_=self.col_izquierda, fill="x", padx=(12, 10), pady=(8, 6))
             f_voz.pack(in_=self.col_izquierda, fill="x", padx=(12, 10), pady=(0, 6))
             f_opts.pack(in_=self.col_izquierda, fill="x", padx=(12, 10), pady=(0, 6))
+            f_modelos.pack(in_=self.col_izquierda, fill="x", padx=(12, 10), pady=(0, 6))
             can_malla.pack(in_=self.col_izquierda, fill="x", padx=(12, 10), pady=(0, 6))
             can_ondas.pack(in_=self.col_izquierda, fill="x", padx=(12, 10), pady=(0, 6))
             lbl_timer.pack(in_=self.col_izquierda, fill="x", pady=(2, 2))
@@ -710,6 +746,7 @@ class InterfazMartina:
             f_micro.pack(fill="x", padx=16, pady=(4, 6))
             f_voz.pack(fill="x", padx=16, pady=(0, 6))
             f_opts.pack(fill="x", padx=16, pady=(0, 6))
+            f_modelos.pack(fill="x", padx=16, pady=(0, 6))
             can_malla.pack(fill="x", padx=16, pady=(0, 8))
             can_ondas.pack(fill="x", padx=16, pady=(0, 8))
             lbl_timer.pack(pady=(2, 2))
@@ -721,6 +758,38 @@ class InterfazMartina:
         if self.exigir_palabra_clave.get():
             return f'● Escuchando ("Oye {NOMBRE_ASISTENTE}...")'
         return "● Escucha directa activa (habla libremente)"
+
+    def _modelos_instalados(self) -> list[str]:
+        try:
+            return sorted({m.model for m in cliente_ollama.list().models})
+        except Exception:
+            return []
+
+    def _rellenar_combo_modelos(self):
+        instalados = self._modelos_instalados()
+        for combo, actual in (
+            (self.combo_modelo_texto, MODELO_TEXTO),
+            (self.combo_modelo_vision, MODELO_VISION),
+        ):
+            valores = instalados or [actual]
+            if actual not in valores:
+                valores = [actual, *valores]
+            combo.configure(values=valores)
+            combo.set(actual)
+
+    def al_cambiar_modelo_texto(self, event=None):
+        global MODELO_TEXTO
+        valor = self.combo_modelo_texto.get().strip()
+        if valor and valor != MODELO_TEXTO:
+            MODELO_TEXTO = valor
+            self.escribir_log("Sistema", f"Modelo normal cambiado a -> {valor} (siguiente orden)")
+
+    def al_cambiar_modelo_vision(self, event=None):
+        global MODELO_VISION
+        valor = self.combo_modelo_vision.get().strip()
+        if valor and valor != MODELO_VISION:
+            MODELO_VISION = valor
+            self.escribir_log("Sistema", f"Modelo de visión cambiado a -> {valor} (siguiente uso de cámara/pantalla)")
 
     def al_cambiar_modo_escucha(self):
         if not hablando_event.is_set() and not alarma_sonando.is_set():
